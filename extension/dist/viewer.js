@@ -21528,7 +21528,7 @@ function sortLinesInReadingOrder(lines, isTwoColumn) {
 function groupLinesIntoParagraphs(lines, bodyFontSize, pageNumber) {
   const paragraphs = [];
   let current = null;
-  const isHeadingText = (txt) => /^(?:\d+(?:\.\d+)*\.?\s+[A-Z]|abstract|introduction|related\s+work|method|experiments|conclusion|references)\b/i.test(
+  const isHeadingText = (txt) => /^(?:\d+(?:\.\d+)*\.?\s+[A-Z][A-Za-z]+|(?:abstract|introduction|related\s+work|method|experiments|conclusion|references)\b)/i.test(
     txt
   );
   for (const line of lines) {

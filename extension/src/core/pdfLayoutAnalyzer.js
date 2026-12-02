@@ -431,7 +431,7 @@ function groupLinesIntoParagraphs(lines, bodyFontSize, pageNumber) {
   const paragraphs = [];
   let current = null;
   const isHeadingText = (txt) =>
-    /^(?:\d+(?:\.\d+)*\.?\s+[A-Z]|abstract|introduction|related\s+work|method|experiments|conclusion|references)\b/i.test(
+    /^(?:\d+(?:\.\d+)*\.?\s+[A-Z][A-Za-z]+|(?:abstract|introduction|related\s+work|method|experiments|conclusion|references)\b)/i.test(
       txt
     );
 
