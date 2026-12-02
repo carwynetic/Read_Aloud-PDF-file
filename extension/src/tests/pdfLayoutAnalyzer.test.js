@@ -424,4 +424,45 @@ describe('pdfLayoutAnalyzer', () => {
       'KANs have no linear weights at all.',
     ]);
   });
+
+  it('detects narrow-gutter 2-column ICML papers with shifted center (arXiv watermark) and stops Table caption propagation', () => {
+    // Simulates Shallow-Deep Networks (arXiv:1810.07052): narrow 14px gutter between columns
+    // and Table 1 caption at top of right column that must NOT leak into following sections.
+    const pages = [
+      {
+        pageNumber: 1,
+        width: 600,
+        height: 800,
+        figureBoxes: [],
+        items: [
+          // Left column (x: 55..292)
+          item('3.1 Attaching the Internal Classifiers', 55, 100, 210, 11),
+          item('An internal classifier consists of two', 55, 120, 235, 10),
+          item('parts: a single fully connected layer.', 55, 133, 235, 10),
+          item('Large output sizes necessitate reduction.', 55, 146, 235, 10),
+          item('This allows us to monitor predictions.', 55, 159, 235, 10),
+          // Right column (x: 306..545 -> gutter is only 14px wide at x=292..306!)
+          item('Table 1: Computational comparison between', 306, 100, 235, 9),
+          item('off-the-shelf CNNs and SDNs.', 306, 111, 180, 9),
+          // Body section below table in right column
+          item('Training. The IC-only training has a', 306, 220, 235, 10),
+          item('major drawback in practice.', 306, 233, 180, 10),
+          item('Table 2 presents the relative accuracy.', 306, 260, 235, 10),
+        ],
+      },
+    ];
+
+    const doc = analyzeDocumentPages(pages, { skipCaptions: true });
+    const texts = doc.sentences.map((s) => s.text);
+    // Left column must be read completely before right column, with zero cross-column merging
+    expect(texts).toEqual([
+      '3.1 Attaching the Internal Classifiers',
+      'An internal classifier consists of two parts: a single fully connected layer.',
+      'Large output sizes necessitate reduction.',
+      'This allows us to monitor predictions.',
+      'Training.',
+      'The IC-only training has a major drawback in practice.',
+      'Table 2 presents the relative accuracy.',
+    ]);
+  });
 });

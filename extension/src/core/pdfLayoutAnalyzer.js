@@ -164,18 +164,84 @@ function buildVisualLines(items, pageWidth, pageHeight) {
     }
   }
 
-  // 2. Merge adjacent items within each row into continuous horizontal segments
-  const midX = pageWidth * 0.5;
-  let splitGutterRows = 0;
-  let continuousCrossingCount = 0;
+  // 2. Detect true 2-column vertical gutter via X-projection across central band [0.40W .. 0.60W]
+  let gutterX = pageWidth * 0.5;
+  let isTwoColumn = false;
 
+  const bandMin = Math.floor(pageWidth * 0.40);
+  const bandMax = Math.ceil(pageWidth * 0.60);
+  let bestGutterX = gutterX;
+  let bestScore = -1;
+
+  for (let gx = bandMin; gx <= bandMax; gx += 2) {
+    let bothSidesRows = 0;
+    let leftOnlyRows = 0;
+    let rightOnlyRows = 0;
+    let crossingRows = 0;
+    for (const row of rows) {
+      let hasLeft = false;
+      let hasRight = false;
+      let crosses = false;
+      let leftMaxX = -Infinity;
+      let rightMinX = Infinity;
+      for (const it of row.items) {
+        const itRight = it.x + it.width;
+        if (it.x < gx - 4 && itRight > gx + 4) {
+          if (it.height <= 14) crosses = true;
+        } else if (itRight <= gx + 4) {
+          hasLeft = true;
+          if (itRight > leftMaxX) leftMaxX = itRight;
+        } else if (it.x >= gx - 4) {
+          hasRight = true;
+          if (it.x < rightMinX) rightMinX = it.x;
+        }
+      }
+      if (crosses) {
+        crossingRows += 1;
+      } else if (hasLeft && hasRight && rightMinX - leftMaxX >= Math.max(8, row.height * 0.85)) {
+        bothSidesRows += 1;
+      } else if (hasLeft && !hasRight) {
+        leftOnlyRows += 1;
+      } else if (hasRight && !hasLeft) {
+        rightOnlyRows += 1;
+      }
+    }
+    const totalLeftRows = bothSidesRows + leftOnlyRows;
+    const totalRightRows = bothSidesRows + rightOnlyRows;
+    if (
+      totalLeftRows >= 3 &&
+      totalRightRows >= 3 &&
+      (bothSidesRows >= 1 || (leftOnlyRows >= 3 && rightOnlyRows >= 3)) &&
+      crossingRows <= Math.max(2, Math.floor((totalLeftRows + totalRightRows) * 0.15))
+    ) {
+      const score =
+        bothSidesRows * 12 +
+        Math.min(totalLeftRows, totalRightRows) * 4 -
+        crossingRows * 18 -
+        Math.abs(gx - pageWidth * 0.5) * 0.02;
+      if (score > bestScore) {
+        bestScore = score;
+        bestGutterX = gx;
+        isTwoColumn = true;
+      }
+    }
+  }
+
+  if (isTwoColumn) {
+    gutterX = bestGutterX;
+  }
+
+  // 3. Merge adjacent items within each row into continuous horizontal segments (never crossing gutterX on 2-col pages)
   for (const row of rows) {
     row.items.sort((a, b) => a.x - b.x);
     const segments = [];
     for (const it of row.items) {
       const prev = segments[segments.length - 1];
-      const maxIntraWordGap = Math.max(22, Math.min(prev ? prev.height : it.height, it.height) * 2.2);
-      if (prev && it.x - (prev.x + prev.width) <= maxIntraWordGap) {
+      const maxIntraWordGap = Math.max(10, Math.min(prev ? prev.height : it.height, it.height) * 1.35);
+      const crossesGutter =
+        isTwoColumn && prev && prev.x + prev.width <= gutterX + 4 && it.x >= gutterX - 4;
+
+      if (prev && !crossesGutter && it.x - (prev.x + prev.width) <= maxIntraWordGap) {
         prev.items.push(it);
         const minX = Math.min(prev.x, it.x);
         const maxX = Math.max(prev.x + prev.width, it.x + it.width);
@@ -196,34 +262,9 @@ function buildVisualLines(items, pageWidth, pageHeight) {
       }
     }
     row.segments = segments;
-
-    // Check if this row has a true 2-column gutter around midX vs continuous crossing text
-    const leftSegs = segments.filter((s) => s.x + s.width < midX + pageWidth * 0.02);
-    const rightSegs = segments.filter((s) => s.x > midX - pageWidth * 0.02);
-    const crossingSegs = segments.filter(
-      (s) => s.x < midX - pageWidth * 0.05 && s.x + s.width > midX + pageWidth * 0.05
-    );
-
-    if (crossingSegs.length > 0) {
-      // Count continuous body-sized segments crossing the center
-      if (crossingSegs.some((s) => s.height <= 14)) {
-        continuousCrossingCount += 1;
-      }
-    } else if (leftSegs.length > 0 && rightSegs.length > 0) {
-      const leftEdge = Math.max(...leftSegs.map((s) => s.x + s.width));
-      const rightEdge = Math.min(...rightSegs.map((s) => s.x));
-      if (rightEdge - leftEdge >= Math.max(12, row.height * 1.1)) {
-        splitGutterRows += 1;
-      }
-    }
   }
 
-  // Only treat page as 2-column if there is a clear repeated center gutter and very few continuous crossing lines
-  const isTwoColumn =
-    splitGutterRows >= 3 &&
-    continuousCrossingCount <= Math.max(2, Math.floor(splitGutterRows * 0.25));
-
-  // 3. Emit final visual lines tagged with 'left' | 'right' | 'full'
+  // 4. Emit final visual lines tagged with 'left' | 'right' | 'full'
   const lines = [];
   for (const row of rows) {
     if (!isTwoColumn) {
@@ -261,9 +302,9 @@ function buildVisualLines(items, pageWidth, pageHeight) {
     } else {
       for (const seg of row.segments) {
         const col =
-          seg.x + seg.width < midX + pageWidth * 0.02
+          seg.x + seg.width <= gutterX + 4
             ? 'left'
-            : seg.x > midX - pageWidth * 0.02
+            : seg.x >= gutterX - 4
               ? 'right'
               : 'full';
         const last = lines[lines.length - 1];
@@ -389,6 +430,10 @@ function sortLinesInReadingOrder(lines, isTwoColumn) {
 function groupLinesIntoParagraphs(lines, bodyFontSize, pageNumber) {
   const paragraphs = [];
   let current = null;
+  const isHeadingText = (txt) =>
+    /^(?:\d+(?:\.\d+)*\.?\s+[A-Z]|abstract|introduction|related\s+work|method|experiments|conclusion|references)\b/i.test(
+      txt
+    );
 
   for (const line of lines) {
     if (!current) {
@@ -401,9 +446,8 @@ function groupLinesIntoParagraphs(lines, bodyFontSize, pageNumber) {
     const isLargeGap = vGap > Math.max(bodyFontSize * 0.95, prev.height * 0.95);
     const isHeadingBreak =
       Math.abs(line.fontSize - prev.fontSize) > bodyFontSize * 0.28 ||
-      /^(?:\d+(?:\.\d+)*\s+[A-Z]|abstract|introduction|related\s+work|method|experiments|conclusion|references)\b/i.test(
-        line.text
-      );
+      isHeadingText(line.text) ||
+      isHeadingText(prev.text);
 
     if (!sameColumn || isLargeGap || isHeadingBreak) {
       paragraphs.push(current);
@@ -618,6 +662,7 @@ export function analyzeDocumentPages(pages, options = {}) {
       let activeCapCol = null;
       let activeCapBottomY = -1;
       let activeCapFontSize = bodyFontSize;
+      let activeCapLineCount = 0;
       const figureCaptionIndices = [];
 
       const prevLineWrappedMidSentence = (idx, col) => {
@@ -646,6 +691,7 @@ export function analyzeDocumentPages(pages, options = {}) {
           activeCapCol = line.col;
           activeCapBottomY = line.y + line.height;
           activeCapFontSize = line.fontSize;
+          activeCapLineCount = 1;
           if (FIGURE_CAPTION_START_RE.test(line.text)) {
             figureCaptionIndices.push(i);
           }
@@ -653,15 +699,19 @@ export function analyzeDocumentPages(pages, options = {}) {
         }
         if (
           activeCapCol === line.col &&
-          line.y - activeCapBottomY <= Math.max(line.height * 0.95, activeCapFontSize * 0.95) &&
-          line.fontSize <= Math.max(activeCapFontSize * 1.06, bodyFontSize * 0.98)
+          activeCapLineCount < 6 &&
+          line.y - activeCapBottomY <= Math.max(line.height * 0.72, activeCapFontSize * 0.72) &&
+          line.fontSize <= Math.max(activeCapFontSize * 1.06, bodyFontSize * 0.96) &&
+          !/^(?:\d+(?:\.\d+)*\s+[A-Z]|abstract|introduction)\b/i.test(line.text)
         ) {
           captionLineIndices.add(i);
           if (skipCaptions) skipReasonByIdx[i] = 'caption';
           activeCapBottomY = line.y + line.height;
+          activeCapLineCount += 1;
           continue;
         }
         activeCapCol = null;
+        activeCapLineCount = 0;
       }
 
       // Walk upward from each Figure N caption in the same horizontal band to skip chart/diagram labels above it
