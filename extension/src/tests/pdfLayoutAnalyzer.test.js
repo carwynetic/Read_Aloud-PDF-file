@@ -465,4 +465,54 @@ describe('pdfLayoutAnalyzer', () => {
       'Table 2 presents the relative accuracy.',
     ]);
   });
+
+  it('uses AI layout regions (DocLayout-YOLO) for exact band reading order, skipping figure/abandon and reading captions', () => {
+    const pages = [
+      {
+        pageNumber: 1,
+        width: 600,
+        height: 800,
+        figureBoxes: [],
+        aiRegions: [
+          { label: 'abandon', confidence: 0.9, x: 0.25, y: 0.02, width: 0.5, height: 0.03 },
+          { label: 'title', confidence: 0.95, x: 0.12, y: 0.08, width: 0.76, height: 0.05 },
+          { label: 'plain text', confidence: 0.94, x: 0.08, y: 0.16, width: 0.40, height: 0.22 },
+          { label: 'figure', confidence: 0.92, x: 0.52, y: 0.16, width: 0.40, height: 0.18 },
+          { label: 'figure_caption', confidence: 0.91, x: 0.52, y: 0.35, width: 0.40, height: 0.06 },
+          { label: 'plain text', confidence: 0.93, x: 0.52, y: 0.44, width: 0.40, height: 0.18 },
+          { label: 'abandon', confidence: 0.89, x: 0.08, y: 0.88, width: 0.40, height: 0.06 },
+        ],
+        items: [
+          // Header
+          item('Shallow-Deep Networks Header', 180, 20, 240, 9),
+          // Full-width title
+          item('Shallow-Deep Networks: Understanding Overthinking', 90, 74, 420, 15),
+          // Left column body
+          item('Deep neural networks have enabled breakthroughs.', 55, 145, 225, 10),
+          item('We study overthinking in detail.', 55, 160, 210, 10),
+          // Right column figure labels (inside figure box)
+          item('Conv1 Conv2 Conv3', 330, 165, 140, 8),
+          item('Final Prediction', 350, 210, 90, 8),
+          // Right column figure caption (MUST be read by default)
+          item('Figure 1: Modifying a standard CNN into an SDN.', 318, 288, 220, 9),
+          // Right column body below caption
+          item('The destructive effect of overthinking poses a challenge.', 318, 365, 220, 10),
+          // Footer / email
+          item('Correspondence to: author@umd.edu.', 55, 715, 200, 8),
+        ],
+      },
+    ];
+
+    const doc = analyzeDocumentPages(pages);
+    expect(doc.sentences.map((s) => s.text)).toEqual([
+      'Shallow-Deep Networks: Understanding Overthinking',
+      'Deep neural networks have enabled breakthroughs.',
+      'We study overthinking in detail.',
+      'Figure 1: Modifying a standard CNN into an SDN.',
+      'The destructive effect of overthinking poses a challenge.',
+    ]);
+    expect(doc.skippedRegions.map((r) => r.reason)).toContain('figure');
+    expect(doc.skippedRegions.map((r) => r.reason)).toContain('header');
+    expect(doc.skippedRegions.map((r) => r.reason)).toContain('footer');
+  });
 });

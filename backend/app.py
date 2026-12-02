@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any, List, Optional
 
+from PIL import Image
 import numpy as np
 import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -21,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from backend.alignment import compute_word_timings
 from backend.cache import DiskLRUCache
+from backend.layout_detector import DocLayoutDetector
 from backend.translator import (
     GoogleFetcher,
     TranslationConfig,
@@ -53,6 +55,15 @@ class TranslateBatchRequest(BaseModel):
     openai_model: Optional[str] = None
 
 
+class LayoutPageInput(BaseModel):
+    pageNumber: int
+    imageBase64: str
+
+
+class LayoutDetectBatchRequest(BaseModel):
+    pages: List[LayoutPageInput]
+
+
 class ReadSentenceRequest(BaseModel):
     text: str = Field(..., description="Original PDF sentence text")
     voice: str = Field(default="hai_dang", description="Preset or cloned voice ID")
@@ -76,8 +87,10 @@ def create_app(
     cache_dir: Optional[Path] = None,
     google_fetcher: Optional[GoogleFetcher] = None,
     warm_up_on_start: bool = False,
+    layout_detector: Optional[Any] = None,
 ) -> FastAPI:
     engine = tts_engine or HybridVieNeuEngine()
+    detector = layout_detector or DocLayoutDetector()
     default_cache_dir = cache_dir or (Path(__file__).parent / ".cache")
     cache = DiskLRUCache(default_cache_dir, max_items=400)
 
@@ -111,6 +124,11 @@ def create_app(
             "ai_translators": {
                 "groq_keys": len(groq_pool),
                 "gemini_keys": len(gemini_pool),
+            },
+            "layout_ai": {
+                "enabled": True,
+                "model": "DocLayout-YOLO-DocStructBench",
+                "device": getattr(detector, "device", "cpu"),
             },
             "warmup_error": getattr(engine, "warmup_error", None),
         }
@@ -314,6 +332,40 @@ def create_app(
             **meta,
             "audioBase64": base64.b64encode(wav_bytes).decode("ascii"),
             "cached": False,
+            "latencyMs": int(round((time.perf_counter() - t0) * 1000)),
+        }
+
+    @app.post("/api/layout/detect-batch")
+    def detect_layout_batch(req: LayoutDetectBatchRequest):
+        if not req.pages:
+            return {"pages": [], "latencyMs": 0}
+
+        t0 = time.perf_counter()
+        out_pages = []
+        for page in req.pages[:25]:
+            raw_b64 = (page.imageBase64 or "").split(",")[-1].strip()
+            if not raw_b64:
+                out_pages.append({"pageNumber": page.pageNumber, "regions": [], "cached": False})
+                continue
+
+            l_key = cache.make_key("layout_v1", raw_b64)
+            cached = cache.get_json(l_key)
+            if cached is not None:
+                out_pages.append({"pageNumber": page.pageNumber, "regions": cached, "cached": True})
+                continue
+
+            try:
+                img_bytes = base64.b64decode(raw_b64)
+                img = Image.open(io.BytesIO(img_bytes))
+                regions = detector.detect_image(img)
+            except Exception as err:
+                raise HTTPException(status_code=500, detail=f"Layout detection failed on page {page.pageNumber}: {err}")
+
+            cache.set_json(l_key, regions)
+            out_pages.append({"pageNumber": page.pageNumber, "regions": regions, "cached": False})
+
+        return {
+            "pages": out_pages,
             "latencyMs": int(round((time.perf_counter() - t0) * 1000)),
         }
 

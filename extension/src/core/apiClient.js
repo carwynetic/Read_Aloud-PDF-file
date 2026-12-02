@@ -93,4 +93,15 @@ export class VieNeuApiClient {
     }
     return await resp.json();
   }
+
+  async detectLayoutBatch(pages, signal) {
+    const resp = await fetch(`${this.baseUrl}/api/layout/detect-batch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pages }),
+      signal,
+    });
+    if (!resp.ok) throw new Error(`Layout AI HTTP ${resp.status}`);
+    return await resp.json();
+  }
 }

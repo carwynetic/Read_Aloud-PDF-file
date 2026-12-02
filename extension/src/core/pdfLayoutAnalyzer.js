@@ -545,9 +545,300 @@ function buildParagraphWordStream(paragraph) {
 }
 
 /**
+ * Classify and order a page using AI layout regions from DocLayout-YOLO.
+ * Eliminates 1-col vs 2-col confusion, figure/table bleed, and caption domino bugs.
+ */
+function buildBodyLinesFromAiRegions(ps, bodyFontSize, options, skippedRegions) {
+  const {
+    skipHeadersFooters = true,
+    skipPageNumbers = true,
+    skipFigures = true,
+    skipCaptions = false,
+    skipFootnotes = true,
+  } = options;
+
+  const pw = ps.width || 600;
+  const ph = ps.height || 800;
+
+  // Record rotated margin watermarks first
+  const rawItems = [];
+  for (const it of ps.rawItems || []) {
+    if (!it || typeof it.str !== 'string') continue;
+    const cleanStr = normalizePdfString(it.str);
+    if (!cleanStr) continue;
+    const norm = {
+      str: cleanStr,
+      x: Number(it.x) || 0,
+      y: Number(it.y) || 0,
+      width: Math.max(1, Number(it.width) || 1),
+      height: Math.max(4, Number(it.height) || 10),
+      rotated: Boolean(it.rotated),
+    };
+    if (norm.rotated) {
+      if (skipHeadersFooters) {
+        skippedRegions.push({
+          id: `skip-${ps.pageNumber}-${skippedRegions.length}`,
+          pageNumber: ps.pageNumber,
+          reason: 'watermark',
+          text: norm.str,
+          rect: {
+            x: clamp01(norm.x / pw),
+            y: clamp01(norm.y / ph),
+            width: clamp01(norm.width / pw),
+            height: clamp01(norm.height / ph),
+          },
+        });
+      }
+    } else {
+      rawItems.push(norm);
+    }
+  }
+
+  // Convert normalized AI regions into pixel regions + assign column role
+  const regions = (ps.aiRegions || []).map((r, idx) => {
+    const rx = r.x * pw;
+    const ry = r.y * ph;
+    const rw = r.width * pw;
+    const rh = r.height * ph;
+    const col =
+      r.x < 0.44 && r.x + r.width > 0.56
+        ? 'full'
+        : r.x + r.width <= 0.53
+          ? 'left'
+          : r.x >= 0.47
+            ? 'right'
+            : 'full';
+    return {
+      idx,
+      label: r.label,
+      confidence: r.confidence ?? 1,
+      norm: r,
+      x: rx,
+      y: ry,
+      width: rw,
+      height: rh,
+      col,
+      items: [],
+    };
+  });
+
+  // Assign each text item to its best-matching AI region (prefer non-abandon if equal)
+  const unassigned = [];
+  for (const it of rawItems) {
+    const cx = it.x + it.width / 2;
+    const cy = it.y + it.height / 2;
+    let bestReg = null;
+    let bestScore = 0;
+
+    for (const reg of regions) {
+      const x1 = Math.max(it.x, reg.x - 4);
+      const y1 = Math.max(it.y, reg.y - 3);
+      const x2 = Math.min(it.x + it.width, reg.x + reg.width + 4);
+      const y2 = Math.min(it.y + it.height, reg.y + reg.height + 3);
+      const insideCenter = cx >= reg.x - 4 && cx <= reg.x + reg.width + 4 && cy >= reg.y - 3 && cy <= reg.y + reg.height + 3;
+      if (x2 > x1 && y2 > y1) {
+        const inter = (x2 - x1) * (y2 - y1);
+        const ratio = inter / Math.max(1, it.width * it.height);
+        const score = ratio + (insideCenter ? 0.5 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          bestReg = reg;
+        }
+      }
+    }
+
+    if (bestReg && bestScore >= 0.25) {
+      bestReg.items.push(it);
+    } else {
+      unassigned.push(it);
+    }
+  }
+
+  // Group items inside a region into visual lines
+  const itemsToLines = (items, colLabel) => {
+    if (!items.length) return [];
+    const sorted = [...items].sort((a, b) => (Math.abs(a.y - b.y) <= 3 ? a.x - b.x : a.y - b.y));
+    const lines = [];
+    for (const it of sorted) {
+      let target = null;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const cand = lines[i];
+        const yTol = Math.max(4, Math.min(cand.height, it.height) * 0.55);
+        if (Math.abs(cand.y - it.y) <= yTol) {
+          target = cand;
+          break;
+        }
+      }
+      if (target) {
+        target.items.push(it);
+        const minX = Math.min(target.x, it.x);
+        const maxX = Math.max(target.x + target.width, it.x + it.width);
+        const minY = Math.min(target.y, it.y);
+        const maxY = Math.max(target.y + target.height, it.y + it.height);
+        target.x = minX;
+        target.y = minY;
+        target.width = maxX - minX;
+        target.height = maxY - minY;
+      } else {
+        lines.push({
+          col: colLabel,
+          x: it.x,
+          y: it.y,
+          width: it.width,
+          height: it.height,
+          items: [it],
+          pageWidth: pw,
+          pageHeight: ph,
+        });
+      }
+    }
+    for (const line of lines) {
+      line.items.sort((a, b) => a.x - b.x);
+      const mergedItems = [];
+      for (const it of line.items) {
+        const prev = mergedItems[mergedItems.length - 1];
+        if (prev) {
+          const gap = it.x - (prev.x + prev.width);
+          const kernThreshold = Math.max(1.2, Math.min(prev.height, it.height) * 0.14);
+          if (gap <= kernThreshold) {
+            prev.str = prev.str + it.str;
+            prev.width = Math.max(prev.x + prev.width, it.x + it.width) - prev.x;
+            prev.y = Math.min(prev.y, it.y);
+            prev.height = Math.max(prev.height, it.height);
+            continue;
+          }
+        }
+        mergedItems.push({ ...it });
+      }
+      line.items = mergedItems;
+      line.text = line.items.map((it) => it.str).join(' ').replace(/\s+/g, ' ').trim();
+      line.fontSize = median(line.items.map((it) => it.height));
+    }
+    return lines;
+  };
+
+  // Band-by-band reading order: full-width regions divide page into bands; within each band read left then right
+  const sortedRegions = [...regions].sort((a, b) => (Math.abs(a.y - b.y) <= 8 ? a.x - b.x : a.y - b.y));
+  const orderedRegions = [];
+  let bandLeft = [];
+  let bandRight = [];
+  const flushBand = () => {
+    bandLeft.sort((a, b) => a.y - b.y);
+    bandRight.sort((a, b) => a.y - b.y);
+    orderedRegions.push(...bandLeft, ...bandRight);
+    bandLeft = [];
+    bandRight = [];
+  };
+  for (const reg of sortedRegions) {
+    if (reg.col === 'full') {
+      flushBand();
+      orderedRegions.push(reg);
+    } else if (reg.col === 'left') {
+      bandLeft.push(reg);
+    } else {
+      bandRight.push(reg);
+    }
+  }
+  flushBand();
+
+  const bodyLines = [];
+  for (const reg of orderedRegions) {
+    if (!reg.items.length) continue;
+    const regLines = itemsToLines(reg.items, reg.col);
+
+    const recordRegSkip = (reason) => {
+      for (const l of regLines) {
+        skippedRegions.push({
+          id: `skip-${ps.pageNumber}-${skippedRegions.length}`,
+          pageNumber: ps.pageNumber,
+          reason,
+          text: l.text,
+          rect: {
+            x: clamp01(l.x / pw),
+            y: clamp01(l.y / ph),
+            width: clamp01(l.width / pw),
+            height: clamp01(l.height / ph),
+          },
+        });
+      }
+    };
+
+    if (reg.label === 'figure') {
+      if (skipFigures) {
+        recordRegSkip('figure');
+        continue;
+      }
+    } else if (reg.label === 'table' || reg.label === 'table_footnote') {
+      if (skipFigures) {
+        recordRegSkip('figure');
+        continue;
+      }
+    } else if (reg.label === 'figure_caption' || reg.label === 'table_caption') {
+      if (skipCaptions) {
+        recordRegSkip('caption');
+        continue;
+      }
+    } else if (reg.label === 'abandon') {
+      const yCenter = reg.norm.y + reg.norm.height / 2;
+      const joined = regLines.map((l) => l.text).join(' ').trim();
+      if (skipPageNumbers && PAGE_NUMBER_RE.test(joined)) {
+        recordRegSkip('page-number');
+        continue;
+      }
+      if (skipHeadersFooters && yCenter < 0.14) {
+        recordRegSkip('header');
+        continue;
+      }
+      if (skipFootnotes && yCenter > 0.72 && FOOTNOTE_PREFIX_RE.test(joined)) {
+        recordRegSkip('footnote');
+        continue;
+      }
+      if (skipHeadersFooters || skipFootnotes) {
+        recordRegSkip(yCenter > 0.72 ? 'footer' : 'header');
+        continue;
+      }
+    } else if (reg.label === 'isolate_formula') {
+      const joined = regLines.map((l) => l.text).join(' ').trim();
+      if (!/[a-z]{4,}/i.test(joined)) {
+        continue;
+      }
+    }
+
+    for (const l of regLines) {
+      // Safety net for margin page numbers/emails even if outside abandon box
+      const yRatio = l.y / ph;
+      const bottomRatio = (l.y + l.height) / ph;
+      if (skipPageNumbers && PAGE_NUMBER_RE.test(l.text) && (yRatio < 0.085 || bottomRatio > 0.88)) {
+        skippedRegions.push({
+          id: `skip-${ps.pageNumber}-${skippedRegions.length}`,
+          pageNumber: ps.pageNumber,
+          reason: 'page-number',
+          text: l.text,
+          rect: { x: clamp01(l.x / pw), y: clamp01(l.y / ph), width: clamp01(l.width / pw), height: clamp01(l.height / ph) },
+        });
+        continue;
+      }
+      if (skipFootnotes && bottomRatio > 0.72 && (EMAIL_RE.test(l.text) || FOOTER_METADATA_RE.test(l.text))) {
+        skippedRegions.push({
+          id: `skip-${ps.pageNumber}-${skippedRegions.length}`,
+          pageNumber: ps.pageNumber,
+          reason: 'footer',
+          text: l.text,
+          rect: { x: clamp01(l.x / pw), y: clamp01(l.y / ph), width: clamp01(l.width / pw), height: clamp01(l.height / ph) },
+        });
+        continue;
+      }
+      bodyLines.push(l);
+    }
+  }
+
+  return bodyLines;
+}
+
+/**
  * Main document analyzer entry point.
  *
- * @param {Array<{pageNumber: number, width: number, height: number, items: Array, figureBoxes?: Array}>} pages
+ * @param {Array<{pageNumber: number, width: number, height: number, items: Array, figureBoxes?: Array, aiRegions?: Array}>} pages
  * @param {Object} options
  */
 export function analyzeDocumentPages(pages, options = {}) {
@@ -570,6 +861,8 @@ export function analyzeDocumentPages(pages, options = {}) {
       width: p.width || 600,
       height: p.height || 800,
       figureBoxes: p.figureBoxes || [],
+      aiRegions: Array.isArray(p.aiRegions) && p.aiRegions.length > 0 ? p.aiRegions : null,
+      rawItems: p.items || [],
       lines: lines || [],
       rotatedItems: rotatedItems || [],
       isTwoColumn: Boolean(isTwoColumn),
@@ -635,221 +928,212 @@ export function analyzeDocumentPages(pages, options = {}) {
   let sentenceSeq = 0;
 
   for (const ps of pageSummaries) {
-    // Record skipped rotated margin watermarks (e.g. vertical arXiv stamps & y-axis labels)
-    if (skipHeadersFooters && ps.rotatedItems.length > 0) {
-      for (const rot of ps.rotatedItems) {
-        skippedRegions.push({
-          id: `skip-${ps.pageNumber}-${skippedRegions.length}`,
-          pageNumber: ps.pageNumber,
-          reason: 'watermark',
-          text: rot.str,
-          rect: {
-            x: clamp01(rot.x / ps.width),
-            y: clamp01(rot.y / ps.height),
-            width: clamp01(rot.width / ps.width),
-            height: clamp01(rot.height / ps.height),
-          },
-        });
-      }
-    }
-
-    const ordered = sortLinesInReadingOrder(ps.lines, ps.isTwoColumn);
-    const skipReasonByIdx = new Array(ordered.length).fill(null);
-    const captionLineIndices = new Set();
-
-    // Pre-pass A: Identify true Figure/Table captions & upward chart/diagram zones above Figure captions
-    if (skipFigures || skipCaptions) {
-      let activeCapCol = null;
-      let activeCapBottomY = -1;
-      let activeCapFontSize = bodyFontSize;
-      let activeCapLineCount = 0;
-      const figureCaptionIndices = [];
-
-      const prevLineWrappedMidSentence = (idx, col) => {
-        for (let k = idx - 1; k >= 0; k--) {
-          if (ordered[k].col !== col) continue;
-          const prev = ordered[k];
-          const prevText = prev.text.trim();
-          const gapY = ordered[idx].y - (prev.y + prev.height);
-          const prevWords = prevText.split(/\s+/).filter(Boolean).length;
-          // Only treat as wrapped mid-sentence prose if previous line is a multi-word body line ending without terminal punctuation
-          return (
-            gapY < ordered[idx].height * 1.65 &&
-            prevWords >= 6 &&
-            prev.fontSize >= bodyFontSize * 0.90 &&
-            /[a-z,]$/.test(prevText)
-          );
+    let bodyLines;
+    if (ps.aiRegions) {
+      bodyLines = buildBodyLinesFromAiRegions(ps, bodyFontSize, options, skippedRegions);
+    } else {
+    // Heuristic fallback when AI layout regions are unavailable
+      if (skipHeadersFooters && ps.rotatedItems.length > 0) {
+        for (const rot of ps.rotatedItems) {
+          skippedRegions.push({
+            id: `skip-${ps.pageNumber}-${skippedRegions.length}`,
+            pageNumber: ps.pageNumber,
+            reason: 'watermark',
+            text: rot.str,
+            rect: {
+              x: clamp01(rot.x / ps.width),
+              y: clamp01(rot.y / ps.height),
+              width: clamp01(rot.width / ps.width),
+              height: clamp01(rot.height / ps.height),
+            },
+          });
         }
-        return false;
-      };
+      }
+
+      const ordered = sortLinesInReadingOrder(ps.lines, ps.isTwoColumn);
+      const skipReasonByIdx = new Array(ordered.length).fill(null);
+      const captionLineIndices = new Set();
+
+      // Pre-pass A: Identify true Figure/Table captions & upward chart/diagram zones above Figure captions
+      if (skipFigures || skipCaptions) {
+        let activeCapCol = null;
+        let activeCapBottomY = -1;
+        let activeCapFontSize = bodyFontSize;
+        let activeCapLineCount = 0;
+        const figureCaptionIndices = [];
+
+        const prevLineWrappedMidSentence = (idx, col) => {
+          for (let k = idx - 1; k >= 0; k--) {
+            if (ordered[k].col !== col) continue;
+            const prev = ordered[k];
+            const prevText = prev.text.trim();
+            const gapY = ordered[idx].y - (prev.y + prev.height);
+            const prevWords = prevText.split(/\s+/).filter(Boolean).length;
+            return (
+              gapY < ordered[idx].height * 1.65 &&
+              prevWords >= 6 &&
+              prev.fontSize >= bodyFontSize * 0.90 &&
+              /[a-z,]$/.test(prevText)
+            );
+          }
+          return false;
+        };
+
+        for (let i = 0; i < ordered.length; i++) {
+          const line = ordered[i];
+          if (CAPTION_START_RE.test(line.text) && !prevLineWrappedMidSentence(i, line.col)) {
+            captionLineIndices.add(i);
+            if (skipCaptions) skipReasonByIdx[i] = 'caption';
+            activeCapCol = line.col;
+            activeCapBottomY = line.y + line.height;
+            activeCapFontSize = line.fontSize;
+            activeCapLineCount = 1;
+            if (FIGURE_CAPTION_START_RE.test(line.text)) {
+              figureCaptionIndices.push(i);
+            }
+            continue;
+          }
+          if (
+            activeCapCol === line.col &&
+            activeCapLineCount < 6 &&
+            line.y - activeCapBottomY <= Math.max(line.height * 0.72, activeCapFontSize * 0.72) &&
+            line.fontSize <= Math.max(activeCapFontSize * 1.06, bodyFontSize * 0.96) &&
+            !/^(?:\d+(?:\.\d+)*\s+[A-Z]|abstract|introduction)\b/i.test(line.text)
+          ) {
+            captionLineIndices.add(i);
+            if (skipCaptions) skipReasonByIdx[i] = 'caption';
+            activeCapBottomY = line.y + line.height;
+            activeCapLineCount += 1;
+            continue;
+          }
+          activeCapCol = null;
+          activeCapLineCount = 0;
+        }
+
+        if (skipFigures) {
+          for (const capIdx of figureCaptionIndices) {
+            const capLine = ordered[capIdx];
+            const capX1 = capLine.x - 28;
+            const capX2 = capLine.x + capLine.width + 28;
+            let prevY = capLine.y;
+            for (let j = capIdx - 1; j >= 0; j--) {
+              const cand = ordered[j];
+              if (cand.col !== capLine.col && capLine.col !== 'full') break;
+              const candX2 = cand.x + cand.width;
+              if (candX2 < capX1 || cand.x > capX2) continue;
+              if (captionLineIndices.has(j) || isProseBodyLine(cand, ps)) break;
+              if (cand.fontSize > bodyFontSize * 1.18) break;
+              if (/^(?:\d+(?:\.\d+)*\s+[A-Z]|abstract|introduction)\b/i.test(cand.text)) break;
+              if (prevY - (cand.y + cand.height) > ps.height * 0.22) break;
+              skipReasonByIdx[j] = 'figure';
+              prevY = cand.y;
+            }
+          }
+        }
+      }
+
+      // Main pass: classify headers, footers, page numbers, footnotes, vector figure interiors
+      bodyLines = [];
+      const footerActiveInCol = new Set();
 
       for (let i = 0; i < ordered.length; i++) {
         const line = ordered[i];
-        if (CAPTION_START_RE.test(line.text) && !prevLineWrappedMidSentence(i, line.col)) {
-          captionLineIndices.add(i);
-          if (skipCaptions) skipReasonByIdx[i] = 'caption';
-          activeCapCol = line.col;
-          activeCapBottomY = line.y + line.height;
-          activeCapFontSize = line.fontSize;
-          activeCapLineCount = 1;
-          if (FIGURE_CAPTION_START_RE.test(line.text)) {
-            figureCaptionIndices.push(i);
-          }
+        const yRatio = line.y / ps.height;
+        const bottomRatio = (line.y + line.height) / ps.height;
+        const centerXRatio = (line.x + line.width / 2) / ps.width;
+        const normKey = normalizeHeaderKey(line.text);
+        const normRect = {
+          x: clamp01(line.x / ps.width),
+          y: clamp01(line.y / ps.height),
+          width: clamp01(line.width / ps.width),
+          height: clamp01(line.height / ps.height),
+        };
+
+        const recordSkip = (reason) => {
+          skippedRegions.push({
+            id: `skip-${ps.pageNumber}-${skippedRegions.length}`,
+            pageNumber: ps.pageNumber,
+            reason,
+            text: line.text,
+            rect: normRect,
+          });
+        };
+
+        if (skipReasonByIdx[i]) {
+          recordSkip(skipReasonByIdx[i]);
           continue;
         }
+
         if (
-          activeCapCol === line.col &&
-          activeCapLineCount < 6 &&
-          line.y - activeCapBottomY <= Math.max(line.height * 0.72, activeCapFontSize * 0.72) &&
-          line.fontSize <= Math.max(activeCapFontSize * 1.06, bodyFontSize * 0.96) &&
-          !/^(?:\d+(?:\.\d+)*\s+[A-Z]|abstract|introduction)\b/i.test(line.text)
+          skipPageNumbers &&
+          PAGE_NUMBER_RE.test(line.text) &&
+          (yRatio < 0.085 || bottomRatio > 0.88) &&
+          (!/^[ivx]$/i.test(line.text.trim()) ||
+            bottomRatio > 0.91 ||
+            Math.abs(centerXRatio - 0.5) < 0.14)
         ) {
-          captionLineIndices.add(i);
-          if (skipCaptions) skipReasonByIdx[i] = 'caption';
-          activeCapBottomY = line.y + line.height;
-          activeCapLineCount += 1;
+          recordSkip('page-number');
           continue;
         }
-        activeCapCol = null;
-        activeCapLineCount = 0;
-      }
 
-      // Walk upward from each Figure N caption in the same horizontal band to skip chart/diagram labels above it
-      if (skipFigures) {
-        for (const capIdx of figureCaptionIndices) {
-          const capLine = ordered[capIdx];
-          const capX1 = capLine.x - 28;
-          const capX2 = capLine.x + capLine.width + 28;
-          let prevY = capLine.y;
-          for (let j = capIdx - 1; j >= 0; j--) {
-            const cand = ordered[j];
-            if (cand.col !== capLine.col && capLine.col !== 'full') break;
-            // Must horizontally overlap the caption's column/figure span (never cross into another column)
-            const candX2 = cand.x + cand.width;
-            if (candX2 < capX1 || cand.x > capX2) continue;
-            // Stop if this is real body prose or another caption
-            if (captionLineIndices.has(j) || isProseBodyLine(cand, ps)) break;
-            // Do not consume large Page 1 title or section headings above the figure
-            if (cand.fontSize > bodyFontSize * 1.18) break;
-            if (/^(?:\d+(?:\.\d+)*\s+[A-Z]|abstract|introduction)\b/i.test(cand.text)) break;
-            // Stop if far above the chart block
-            if (prevY - (cand.y + cand.height) > ps.height * 0.22) break;
-            skipReasonByIdx[j] = 'figure';
-            prevY = cand.y;
+        if (
+          skipHeadersFooters &&
+          line.fontSize <= bodyFontSize * 1.18 &&
+          (yRatio < 0.068 || (yRatio < 0.12 && (topRepeatCounts.get(normKey) || 0) >= 2))
+        ) {
+          recordSkip('header');
+          continue;
+        }
+
+        if (
+          skipHeadersFooters &&
+          (bottomRatio > 0.945 ||
+            (bottomRatio > 0.88 && (bottomRepeatCounts.get(normKey) || 0) >= 2) ||
+            (bottomRatio > 0.70 && FOOTER_METADATA_RE.test(line.text)) ||
+            (bottomRatio > 0.72 &&
+              footerActiveInCol.has(line.col) &&
+              line.fontSize <= bodyFontSize * 0.96))
+        ) {
+          if (bottomRatio > 0.70 && line.fontSize <= bodyFontSize * 0.96) {
+            footerActiveInCol.add(line.col);
+          }
+          recordSkip('footer');
+          continue;
+        }
+
+        if (
+          skipFootnotes &&
+          bottomRatio > 0.72 &&
+          line.fontSize <= bodyFontSize * 0.90 &&
+          (FOOTNOTE_PREFIX_RE.test(line.text) ||
+            EMAIL_RE.test(line.text) ||
+            FOOTER_METADATA_RE.test(line.text))
+        ) {
+          footerActiveInCol.add(line.col);
+          recordSkip('footnote');
+          continue;
+        }
+
+        if (skipFigures && ps.figureBoxes.length > 0 && !(!skipCaptions && captionLineIndices.has(i))) {
+          const insideFigure = ps.figureBoxes.some(
+            (fig) => intersectionRatio(line, fig) >= 0.35 || rectsOverlap(line, fig, 2)
+          );
+          if (insideFigure) {
+            recordSkip('figure');
+            continue;
           }
         }
-      }
-    }
 
-    // Main pass: classify headers, footers, page numbers, footnotes, vector figure interiors
-    const bodyLines = [];
-    const footerActiveInCol = new Set();
-
-    for (let i = 0; i < ordered.length; i++) {
-      const line = ordered[i];
-      const yRatio = line.y / ps.height;
-      const bottomRatio = (line.y + line.height) / ps.height;
-      const centerXRatio = (line.x + line.width / 2) / ps.width;
-      const normKey = normalizeHeaderKey(line.text);
-      const normRect = {
-        x: clamp01(line.x / ps.width),
-        y: clamp01(line.y / ps.height),
-        width: clamp01(line.width / ps.width),
-        height: clamp01(line.height / ps.height),
-      };
-
-      const recordSkip = (reason) => {
-        skippedRegions.push({
-          id: `skip-${ps.pageNumber}-${skippedRegions.length}`,
-          pageNumber: ps.pageNumber,
-          reason,
-          text: line.text,
-          rect: normRect,
-        });
-      };
-
-      // 0. Already marked as caption or caption-anchored figure label
-      if (skipReasonByIdx[i]) {
-        recordSkip(skipReasonByIdx[i]);
-        continue;
-      }
-
-      // 1. Standalone page number (avoid false positive on single math letter like 'i' inside a top diagram)
-      if (
-        skipPageNumbers &&
-        PAGE_NUMBER_RE.test(line.text) &&
-        (yRatio < 0.085 || bottomRatio > 0.88) &&
-        (!/^[ivx]$/i.test(line.text.trim()) ||
-          bottomRatio > 0.91 ||
-          Math.abs(centerXRatio - 0.5) < 0.14)
-      ) {
-        recordSkip('page-number');
-        continue;
-      }
-
-      // 2. Running header (never skip large Page 1 display titles!)
-      if (
-        skipHeadersFooters &&
-        line.fontSize <= bodyFontSize * 1.18 &&
-        (yRatio < 0.068 || (yRatio < 0.12 && (topRepeatCounts.get(normKey) || 0) >= 2))
-      ) {
-        recordSkip('header');
-        continue;
-      }
-
-      // 3. Running footer / conference copyright / bottom emails / continuation lines of an active footer block
-      if (
-        skipHeadersFooters &&
-        (bottomRatio > 0.945 ||
-          (bottomRatio > 0.88 && (bottomRepeatCounts.get(normKey) || 0) >= 2) ||
-          (bottomRatio > 0.70 && FOOTER_METADATA_RE.test(line.text)) ||
-          (bottomRatio > 0.72 &&
-            footerActiveInCol.has(line.col) &&
-            line.fontSize <= bodyFontSize * 0.96))
-      ) {
-        if (bottomRatio > 0.70 && line.fontSize <= bodyFontSize * 0.96) {
-          footerActiveInCol.add(line.col);
-        }
-        recordSkip('footer');
-        continue;
-      }
-
-      // 4. Footnotes near page bottom (smaller font size, superscript/email prefix, or continuation)
-      if (
-        skipFootnotes &&
-        bottomRatio > 0.72 &&
-        line.fontSize <= bodyFontSize * 0.90 &&
-        (FOOTNOTE_PREFIX_RE.test(line.text) ||
-          EMAIL_RE.test(line.text) ||
-          FOOTER_METADATA_RE.test(line.text))
-      ) {
-        footerActiveInCol.add(line.col);
-        recordSkip('footnote');
-        continue;
-      }
-
-      // 5. Text inside raster or vector figure / diagram graphic bounding boxes
-      // (Preserve caption lines when user wants captions read)
-      if (skipFigures && ps.figureBoxes.length > 0 && !( !skipCaptions && captionLineIndices.has(i) )) {
-        const insideFigure = ps.figureBoxes.some(
-          (fig) => intersectionRatio(line, fig) >= 0.35 || rectsOverlap(line, fig, 2)
-        );
-        if (insideFigure) {
-          recordSkip('figure');
+        if (
+          line.fontSize < bodyFontSize * 0.74 &&
+          line.text.length <= 8 &&
+          !/[a-z]{3,}/i.test(line.text)
+        ) {
           continue;
         }
-      }
 
-      // 6. Skip isolated tiny subscript/superscript noise lines (e.g. standalone "i j", "k", "1")
-      if (
-        line.fontSize < bodyFontSize * 0.74 &&
-        line.text.length <= 8 &&
-        !/[a-z]{3,}/i.test(line.text)
-      ) {
-        continue;
+        bodyLines.push(line);
       }
-
-      bodyLines.push(line);
     }
 
     const pageParagraphs = groupLinesIntoParagraphs(bodyLines, bodyFontSize, ps.pageNumber);

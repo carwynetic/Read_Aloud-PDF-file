@@ -187,8 +187,9 @@ async function connectBackend(silent = false) {
     const groqCount = health?.ai_translators?.groq_keys || 0;
     const gemCount = health?.ai_translators?.gemini_keys || 0;
     const isGpu = String(health?.tts_mode || '').toLowerCase().startsWith('cuda');
+    const hasLayoutAi = Boolean(health?.layout_ai?.enabled);
     if (isGpu && (groqCount || gemCount)) {
-      label.textContent = 'VieNeu GPU + AI';
+      label.textContent = hasLayoutAi ? 'VieNeu GPU + AI Layout' : 'VieNeu GPU + AI';
     } else if (isGpu) {
       label.textContent = 'VieNeu GPU sẵn sàng';
     } else {
@@ -201,8 +202,10 @@ async function connectBackend(silent = false) {
       buildPrefetchQueue();
     }
     await refreshVoices();
-    // Proactively batch-translate next 12 sentences + pre-buffer first 3 audio clips
-    if (state.analyzed?.sentences?.length && !state.isPlaying) {
+    // If a PDF was loaded before backend finished warming up, run DocLayout-YOLO now
+    if (state.rawPages.length && state.rawPages.some((p) => !p.aiRegions)) {
+      runAiLayoutDetection();
+    } else if (state.analyzed?.sentences?.length && !state.isPlaying) {
       state.prefetchQueue?.warm(state.analyzed.sentences, state.currentSentenceIndex, 3);
     }
   } catch {
@@ -475,16 +478,72 @@ async function renderAllPagesAndAnalyze() {
     }
 
     const figureBoxes = await extractFigureBoxesFromPdfPage(page, viewport, pdfjsLib.OPS);
+    // Capture compact JPEG snapshot for DocLayout-YOLO AI layout detection
+    let snapshotBase64 = null;
+    try {
+      const targetW = Math.min(960, canvas.width);
+      const scaleRatio = targetW / Math.max(1, canvas.width);
+      const snapCanvas = document.createElement('canvas');
+      snapCanvas.width = Math.max(1, Math.round(targetW));
+      snapCanvas.height = Math.max(1, Math.round(canvas.height * scaleRatio));
+      const sctx = snapCanvas.getContext('2d');
+      sctx.drawImage(canvas, 0, 0, snapCanvas.width, snapCanvas.height);
+      snapshotBase64 = snapCanvas.toDataURL('image/jpeg', 0.78);
+    } catch {
+      snapshotBase64 = null;
+    }
+
     state.rawPages.push({
       pageNumber: pageNum,
       width: viewport.width,
       height: viewport.height,
       items,
       figureBoxes,
+      snapshotBase64,
+      aiRegions: null,
     });
   }
 
   reanalyzeLayout(true);
+  await runAiLayoutDetection();
+}
+
+let layoutDetecting = false;
+async function runAiLayoutDetection() {
+  if (layoutDetecting || !state.rawPages.length) return;
+  if (!el.backendChip.classList.contains('is-online')) return;
+  const pending = state.rawPages.filter((p) => !p.aiRegions && p.snapshotBase64);
+  if (!pending.length) return;
+
+  layoutDetecting = true;
+  try {
+    const chunkSize = 8;
+    let updated = false;
+    for (let i = 0; i < pending.length; i += chunkSize) {
+      const chunk = pending.slice(i, i + chunkSize).map((p) => ({
+        pageNumber: p.pageNumber,
+        imageBase64: p.snapshotBase64,
+      }));
+      const res = await state.api.detectLayoutBatch(chunk);
+      for (const item of res?.pages || []) {
+        const target = state.rawPages.find((p) => p.pageNumber === item.pageNumber);
+        if (target && Array.isArray(item.regions)) {
+          target.aiRegions = item.regions;
+          updated = true;
+        }
+      }
+    }
+    if (updated && !state.isPlaying) {
+      reanalyzeLayout(true);
+    } else if (updated) {
+      // If user already started reading, preserve current reading progress safely
+      reanalyzeLayout(false);
+    }
+  } catch (err) {
+    console.warn('[DocLayout-YOLO] Fallback to geometric analyzer:', err?.message || err);
+  } finally {
+    layoutDetecting = false;
+  }
 }
 
 function reanalyzeLayout(resetIndex = false) {
